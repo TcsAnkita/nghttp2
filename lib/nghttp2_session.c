@@ -726,6 +726,7 @@ static int free_streams(void *entry, void *ptr) {
   if (item && !item->queued && item != session->aob.item) {
     nghttp2_outbound_item_free(item, mem);
     nghttp2_mem_free(mem, item);
+    stream->item = NULL;
   }
 
   nghttp2_stream_free(stream);
@@ -742,6 +743,7 @@ static void ob_q_free(nghttp2_outbound_queue *q, nghttp2_mem *mem) {
     nghttp2_mem_free(mem, item);
     item = next;
   }
+  q->head = NULL;
 }
 
 static int inflight_settings_new(nghttp2_inflight_settings **settings_ptr,
@@ -1313,6 +1315,7 @@ int nghttp2_session_close_stream(nghttp2_session *session, int32_t stream_id,
     if (!item->queued && item != session->aob.item) {
       nghttp2_outbound_item_free(item, mem);
       nghttp2_mem_free(mem, item);
+      stream->item = NULL;
     }
   }
 
@@ -2771,6 +2774,77 @@ static void session_after_frame_sent2(nghttp2_session *session) {
   return;
 }
 
+/*
+ * Called after a frame is sent as per fast_cb (w/o cb).  This
+ * function is responsible to reset session->aob and also detaches
+ * item from stream when stream is DATA and END  OF STREAM
+ */
+static void session_after_frame_sent3(nghttp2_session *session) {
+  nghttp2_active_outbound_item *aob = &session->aob;
+  nghttp2_outbound_item *item = aob->item;
+  nghttp2_bufs *framebufs = &aob->framebufs;
+  nghttp2_frame *frame;
+  nghttp2_mem *mem;
+  nghttp2_stream *stream;
+  nghttp2_data_aux_data *aux_data;
+
+  mem = &session->mem;
+  frame = &item->frame;
+
+  if (frame->hd.type != NGHTTP2_DATA) {
+
+    if (frame->hd.type == NGHTTP2_HEADERS ||
+        frame->hd.type == NGHTTP2_PUSH_PROMISE) {
+
+      if (nghttp2_bufs_next_present(framebufs)) {
+        framebufs->cur = framebufs->cur->next;
+
+        DEBUGF("send: next CONTINUATION frame, %zu bytes\n",
+               nghttp2_buf_len(&framebufs->cur->buf));
+
+        return;
+      }
+    }
+
+    active_outbound_item_reset(&session->aob, mem);
+
+    return;
+  }
+
+  /* DATA frame */
+
+  aux_data = &item->aux_data.data;
+
+  stream = nghttp2_session_get_stream(session, frame->hd.stream_id);
+
+  if (stream && aux_data->eof) {
+    session_detach_stream_item(session, stream);
+    active_outbound_item_reset(aob, mem);
+
+    return;
+  }
+
+  /* Reset no_copy here because next write may not use this. */
+  aux_data->no_copy = 0;
+
+  /* If session is closed or RST_STREAM was queued, we won't send
+     further data. */
+  if (nghttp2_session_predicate_data_send(session, stream) != 0) {
+    if (stream) {
+      session_detach_stream_item(session, stream);
+    }
+
+    active_outbound_item_reset(aob, mem);
+
+    return;
+  }
+
+  aob->item = NULL;
+  active_outbound_item_reset(&session->aob, mem);
+
+  return;
+}
+
 static int session_call_send_data(nghttp2_session *session,
                                   nghttp2_outbound_item *item,
                                   nghttp2_bufs *framebufs) {
@@ -2990,7 +3064,7 @@ static nghttp2_ssize nghttp2_session_mem_send_internal(nghttp2_session *session,
 
         /* Frame has completely sent */
         if (fast_cb) {
-          session_after_frame_sent2(session);
+          session_after_frame_sent3(session);
         } else {
           rv = session_after_frame_sent1(session);
           if (rv < 0) {
