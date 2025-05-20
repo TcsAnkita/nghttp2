@@ -726,7 +726,7 @@ static int free_streams(void *entry, void *ptr) {
   if (item && !item->queued && item != session->aob.item) {
     nghttp2_outbound_item_free(item, mem);
     nghttp2_mem_free(mem, item);
-    stream->item = NULL;
+    stream->item = NULL; //need to detach?
   }
 
   nghttp2_stream_free(stream);
@@ -1315,7 +1315,7 @@ int nghttp2_session_close_stream(nghttp2_session *session, int32_t stream_id,
     if (!item->queued && item != session->aob.item) {
       nghttp2_outbound_item_free(item, mem);
       nghttp2_mem_free(mem, item);
-      stream->item = NULL;
+      stream->item = NULL; // need to detach ?
     }
   }
 
